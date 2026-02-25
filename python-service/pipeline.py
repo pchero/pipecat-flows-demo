@@ -1,0 +1,214 @@
+import asyncio
+import os
+import time
+from loguru import logger
+
+# TTS
+from pipecat.services.google.tts import GoogleTTSService
+
+# STT
+from pipecat.services.google.stt import GoogleSTTService
+from pipecat.transcriptions.language import Language
+
+# LLM
+try:
+    from pipecat.services.google.llm import GoogleLLMService
+    HAS_GOOGLE_LLM = True
+except ImportError:
+    HAS_GOOGLE_LLM = False
+    from pipecat.services.openai.llm import OpenAILLMService
+
+from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
+
+# Pipeline
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import LLMRunFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.serializers.protobuf import ProtobufFrameSerializer
+from pipecat.transports.websocket.client import (
+    WebsocketClientParams,
+    WebsocketClientTransport,
+)
+
+from task import task_manager
+
+PIPECATCALL_ADDRESS = os.environ.get("PIPECATCALL_ADDRESS", "localhost:8080")
+PIPECATCALL_WS_URL = "ws://" + PIPECATCALL_ADDRESS
+PIPELINE_SESSION_TIMEOUT = 180
+
+
+def _parse_language(language_str: str) -> Language:
+    try:
+        return Language[language_str.replace("-", "_").upper()]
+    except (KeyError, AttributeError):
+        return Language.EN_US
+
+
+def create_stt_service(language: str = None):
+    lang = _parse_language(language) if language else Language.EN_US
+    return GoogleSTTService(
+        params=GoogleSTTService.InputParams(
+            languages=[lang],
+            model="latest_long",
+            enable_automatic_punctuation=True,
+            enable_interim_results=True,
+        ),
+    )
+
+
+def create_tts_service(voice_id: str = None):
+    return GoogleTTSService(
+        voice_id=voice_id or "en-US-Chirp3-HD-Charon",
+    )
+
+
+def create_llm_service(llm_type: str, messages: list[dict]):
+    valid_messages = [m for m in messages if m.get("role") and m.get("content")]
+
+    if "." in llm_type:
+        service_name, model_name = llm_type.split(".", 1)
+    else:
+        raise ValueError(f"Wrong LLM format: {llm_type}. Expected: 'service.model'")
+
+    if service_name.lower() == "google":
+        if HAS_GOOGLE_LLM:
+            llm = GoogleLLMService(model=model_name)
+        else:
+            llm = OpenAILLMService(
+                model=model_name,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            )
+        ctx = OpenAILLMContext(messages=valid_messages)
+        aggregator = llm.create_context_aggregator(ctx)
+        return llm, aggregator
+    else:
+        raise ValueError(f"Unsupported LLM service: {service_name}")
+
+
+def create_websocket_transport(direction: str, id: str, vad_analyzer=None):
+    uri = f"{PIPECATCALL_WS_URL}/ws/pipecat/{id}?direction={direction}"
+    logger.info(f"WebSocket transport URI: {uri}")
+
+    return WebsocketClientTransport(
+        uri=uri,
+        params=WebsocketClientParams(
+            serializer=ProtobufFrameSerializer(),
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            add_wav_header=False,
+            vad_analyzer=vad_analyzer,
+            session_timeout=PIPELINE_SESSION_TIMEOUT,
+        ),
+    )
+
+
+async def run_pipeline(
+    id: str,
+    llm_type: str,
+    stt_language: str = None,
+    tts_voice_id: str = None,
+    llm_messages: list = None,
+):
+    total_start = time.monotonic()
+    logger.info(f"Starting pipeline id={id}")
+
+    if llm_messages is None:
+        llm_messages = []
+
+    transport_input = None
+    transport_output = None
+    task = None
+
+    init_tasks = {}
+
+    async def init_stt_and_input_ws():
+        stt_service = create_stt_service(language=stt_language)
+        vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.8))
+        transport = create_websocket_transport("input", id, vad_analyzer=vad_analyzer)
+        return {"stt_service": stt_service, "transport_input": transport}
+
+    async def init_tts():
+        tts_service = create_tts_service(voice_id=tts_voice_id)
+        return {"tts_service": tts_service}
+
+    async def init_llm():
+        llm_service, aggregator = create_llm_service(llm_type, llm_messages)
+        return {"llm_service": llm_service, "llm_context_aggregator": aggregator}
+
+    async def init_output_ws():
+        transport = create_websocket_transport("output", id, vad_analyzer=None)
+        return {"transport_output": transport}
+
+    init_tasks["stt_input"] = asyncio.create_task(init_stt_and_input_ws())
+    init_tasks["tts"] = asyncio.create_task(init_tts())
+    init_tasks["llm"] = asyncio.create_task(init_llm())
+    init_tasks["ws_output"] = asyncio.create_task(init_output_ws())
+
+    try:
+        results_list = await asyncio.gather(*init_tasks.values())
+    except Exception as e:
+        logger.error(f"Pipeline init failed: {e}")
+        for t in init_tasks.values():
+            if not t.done():
+                t.cancel()
+        raise
+
+    results = {}
+    for part in results_list:
+        results.update(part)
+
+    logger.info(f"All components initialized in {time.monotonic() - total_start:.3f}s")
+
+    stt_service = results["stt_service"]
+    tts_service = results["tts_service"]
+    llm_service = results["llm_service"]
+    llm_context_aggregator = results["llm_context_aggregator"]
+    transport_input = results["transport_input"]
+    transport_output = results["transport_output"]
+
+    pipeline = Pipeline([
+        transport_input.input(),
+        stt_service,
+        llm_context_aggregator.user(),
+        llm_service,
+        tts_service,
+        llm_context_aggregator.assistant(),
+        transport_output.output(),
+    ])
+
+    task = PipelineTask(
+        pipeline,
+        params=PipelineParams(
+            audio_out_sample_rate=16000,
+            enable_metrics=True,
+            enable_usage_metrics=True,
+        ),
+    )
+
+    await task_manager.add(id, task)
+
+    # Warmup: trigger initial LLM greeting
+    await task.queue_frames([LLMRunFrame()])
+
+    runner = PipelineRunner()
+    logger.info(f"Total init: {time.monotonic() - total_start:.3f}s. Running pipeline id={id}")
+
+    try:
+        await runner.run(task)
+    except asyncio.CancelledError:
+        logger.info(f"Pipeline cancelled id={id}")
+    except Exception as e:
+        logger.error(f"Pipeline error id={id}: {e}")
+    finally:
+        logger.info(f"Cleaning up pipeline id={id}")
+        if task:
+            await task.cancel()
+        if transport_input:
+            await transport_input.cleanup()
+        if transport_output:
+            await transport_output.cleanup()
+        await task_manager.remove(id)
+        logger.info(f"Pipeline cleaned id={id}")
