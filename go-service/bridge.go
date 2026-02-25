@@ -17,8 +17,11 @@ const (
 func BridgeAudio(session *Session) {
 	log.Printf("Starting audio bridge for session %s", session.ID)
 
+	session.BridgeWg.Add(2)
+
 	// Asterisk → Pipecat (raw PCM → protobuf)
 	go func() {
+		defer session.BridgeWg.Done()
 		defer log.Printf("Asterisk→Pipecat bridge exiting session %s", session.ID)
 		var packetID uint64
 		for {
@@ -70,6 +73,7 @@ func BridgeAudio(session *Session) {
 
 	// Pipecat → Asterisk (protobuf → raw PCM)
 	go func() {
+		defer session.BridgeWg.Done()
 		defer log.Printf("Pipecat→Asterisk bridge exiting session %s", session.ID)
 		for {
 			if session.Ctx.Err() != nil {

@@ -17,18 +17,20 @@ class TaskManager:
             return self._tasks.pop(id, None)
 
     async def stop(self, id: str):
+        # Pop task and release lock BEFORE awaiting cancel, because
+        # task.cancel() triggers pipeline finally → task_manager.remove()
+        # which also acquires the lock (asyncio.Lock is not reentrant).
         async with self._lock:
-            task = self._tasks.get(id)
-            if not task:
-                return False
-            logger.info(f"Stopping pipeline task id='{id}'")
-            try:
-                await task.cancel()
-                self._tasks.pop(id, None)
-                return True
-            except Exception as e:
-                logger.error(f"Error stopping pipeline task id='{id}': {e}")
-                return False
+            task = self._tasks.pop(id, None)
+        if not task:
+            return False
+        logger.info(f"Stopping pipeline task id='{id}'")
+        try:
+            await task.cancel()
+            return True
+        except Exception as e:
+            logger.error(f"Error stopping pipeline task id='{id}': {e}")
+            return False
 
 
 task_manager = TaskManager()

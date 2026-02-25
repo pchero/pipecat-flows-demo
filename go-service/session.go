@@ -19,6 +19,8 @@ type Session struct {
 	PipecatOutputConn *websocket.Conn
 	PipecatInputCh    chan *websocket.Conn
 	PipecatOutputCh   chan *websocket.Conn
+	BridgeWg          sync.WaitGroup
+	cleanupOnce       sync.Once
 }
 
 type SessionManager struct {

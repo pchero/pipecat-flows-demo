@@ -82,15 +82,17 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	session := sm.Create(sessionID, channelID, sessionCtx, sessionCancel)
 
-	go func() {
-		<-sessionCtx.Done()
+	// Cleanup runs exactly once via sync.Once when this function returns.
+	// All session field writes happen before <-sessionCtx.Done(), so cleanup
+	// never races with initialization.
+	defer func() {
+		sessionCancel()
 		cleanupSession(sm, ari, session)
 	}()
 
 	// Answer the inbound channel
 	if err := ari.AnswerChannel(sessionCtx, channelID); err != nil {
 		log.Printf("Failed to answer channel %s: %v", channelID, err)
-		sessionCancel()
 		return
 	}
 	log.Printf("Answered channel %s for session %s", channelID, sessionID)
@@ -99,7 +101,6 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	em, err := ari.CreateExternalMedia(sessionCtx)
 	if err != nil {
 		log.Printf("Failed to create ExternalMedia session %s: %v", sessionID, err)
-		sessionCancel()
 		return
 	}
 	session.EMChannelID = em.ID
@@ -110,7 +111,6 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	astConn, err := ari.ConnectAsteriskWS(sessionCtx, connectionID)
 	if err != nil {
 		log.Printf("Failed to connect Asterisk WS session %s: %v", sessionID, err)
-		sessionCancel()
 		return
 	}
 	session.AstConn = astConn
@@ -120,19 +120,16 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	bridge, err := ari.CreateBridge(sessionCtx)
 	if err != nil {
 		log.Printf("Failed to create bridge session %s: %v", sessionID, err)
-		sessionCancel()
 		return
 	}
 	session.BridgeID = bridge.ID
 
 	if err := ari.AddChannelToBridge(sessionCtx, bridge.ID, channelID); err != nil {
 		log.Printf("Failed to add inbound channel to bridge session %s: %v", sessionID, err)
-		sessionCancel()
 		return
 	}
 	if err := ari.AddChannelToBridge(sessionCtx, bridge.ID, em.ID); err != nil {
 		log.Printf("Failed to add EM channel to bridge session %s: %v", sessionID, err)
-		sessionCancel()
 		return
 	}
 	log.Printf("Bridge %s ready [%s, %s] session %s", bridge.ID, channelID, em.ID, sessionID)
@@ -140,7 +137,6 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	// Start Python Pipecat pipeline
 	if err := startPythonRunner(sessionCtx, sessionID); err != nil {
 		log.Printf("Failed to start Python runner session %s: %v", sessionID, err)
-		sessionCancel()
 		return
 	}
 	log.Printf("Python pipeline started session %s", sessionID)
@@ -152,7 +148,6 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 		log.Printf("Pipecat input WS connected session %s", sessionID)
 	case <-time.After(30 * time.Second):
 		log.Printf("Timeout waiting for Pipecat input WS session %s", sessionID)
-		sessionCancel()
 		return
 	case <-sessionCtx.Done():
 		return
@@ -164,12 +159,17 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 		log.Printf("Pipecat output WS connected session %s", sessionID)
 	case <-time.After(30 * time.Second):
 		log.Printf("Timeout waiting for Pipecat output WS session %s", sessionID)
-		sessionCancel()
+		return
+	case <-sessionCtx.Done():
 		return
 	}
 
 	BridgeAudio(session)
 	log.Printf("Audio bridge started session %s", sessionID)
+
+	// Block until session is cancelled (by StasisEnd or parent context).
+	// All field writes are done above, so cleanup in defer cannot race.
+	<-sessionCtx.Done()
 }
 
 func handleStasisEnd(sm *SessionManager, event ARIEvent) {
@@ -189,32 +189,38 @@ func handleStasisEnd(sm *SessionManager, event ARIEvent) {
 }
 
 func cleanupSession(sm *SessionManager, ari *ARIClient, session *Session) {
-	log.Printf("Cleaning up session %s", session.ID)
+	session.cleanupOnce.Do(func() {
+		log.Printf("Cleaning up session %s", session.ID)
 
-	stopPythonRunner(session.ID)
+		stopPythonRunner(session.ID)
 
-	if session.AstConn != nil {
-		session.AstConn.Close()
-	}
-	if session.PipecatInputConn != nil {
-		session.PipecatInputConn.Close()
-	}
-	if session.PipecatOutputConn != nil {
-		session.PipecatOutputConn.Close()
-	}
+		// Close WebSocket connections first to unblock bridge goroutines
+		if session.AstConn != nil {
+			session.AstConn.Close()
+		}
+		if session.PipecatInputConn != nil {
+			session.PipecatInputConn.Close()
+		}
+		if session.PipecatOutputConn != nil {
+			session.PipecatOutputConn.Close()
+		}
 
-	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cleanCancel()
+		// Wait for bridge goroutines to exit before ARI cleanup
+		session.BridgeWg.Wait()
 
-	if session.EMChannelID != "" {
-		ari.HangupChannel(cleanCtx, session.EMChannelID)
-	}
-	if session.BridgeID != "" {
-		ari.DeleteBridge(cleanCtx, session.BridgeID)
-	}
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
 
-	sm.Delete(session.ID)
-	log.Printf("Session %s cleaned up", session.ID)
+		if session.EMChannelID != "" {
+			ari.HangupChannel(cleanCtx, session.EMChannelID)
+		}
+		if session.BridgeID != "" {
+			ari.DeleteBridge(cleanCtx, session.BridgeID)
+		}
+
+		sm.Delete(session.ID)
+		log.Printf("Session %s cleaned up", session.ID)
+	})
 }
 
 func startPythonRunner(ctx context.Context, sessionID string) error {
