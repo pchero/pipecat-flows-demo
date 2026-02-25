@@ -17,7 +17,6 @@ type Session struct {
 	AstConn           *websocket.Conn
 	PipecatInputConn  *websocket.Conn
 	PipecatOutputConn *websocket.Conn
-	AstConnCh         chan *websocket.Conn
 	PipecatInputCh    chan *websocket.Conn
 	PipecatOutputCh   chan *websocket.Conn
 }
@@ -39,7 +38,6 @@ func (sm *SessionManager) Create(id, inboundChannelID string, ctx context.Contex
 		InboundChannelID: inboundChannelID,
 		Ctx:              ctx,
 		Cancel:           cancel,
-		AstConnCh:        make(chan *websocket.Conn, 1),
 		PipecatInputCh:   make(chan *websocket.Conn, 1),
 		PipecatOutputCh:  make(chan *websocket.Conn, 1),
 	}

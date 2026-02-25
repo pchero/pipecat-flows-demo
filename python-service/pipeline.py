@@ -3,6 +3,10 @@ import os
 import time
 from loguru import logger
 
+from google import genai
+import google.oauth2.service_account
+from google.auth.transport.requests import Request
+
 # TTS
 from pipecat.services.google.tts import GoogleTTSService
 
@@ -11,14 +15,40 @@ from pipecat.services.google.stt import GoogleSTTService
 from pipecat.transcriptions.language import Language
 
 # LLM
-try:
-    from pipecat.services.google.llm import GoogleLLMService
-    HAS_GOOGLE_LLM = True
-except ImportError:
-    HAS_GOOGLE_LLM = False
-    from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.google.llm import GoogleLLMService
 
 from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
+
+GOOGLE_CREDENTIALS_PATH = os.environ.get(
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "/home/pchero/service_accounts/google_service_account.json",
+)
+
+
+VERTEX_PROJECT = os.environ.get("VERTEX_PROJECT", "voipbin-production")
+VERTEX_LOCATION = os.environ.get("VERTEX_LOCATION", "us-central1")
+
+
+class ServiceAccountGoogleLLMService(GoogleLLMService):
+    """GoogleLLMService using service account credentials via Vertex AI."""
+
+    def __init__(self, *, credentials_path: str, **kwargs):
+        self._sa_credentials_path = credentials_path
+        # Pass a dummy api_key to satisfy the parent constructor
+        super().__init__(api_key="unused", **kwargs)
+
+    def create_client(self):
+        creds = google.oauth2.service_account.Credentials.from_service_account_file(
+            self._sa_credentials_path,
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        )
+        creds.refresh(Request())
+        self._client = genai.Client(
+            vertexai=True,
+            project=VERTEX_PROJECT,
+            location=VERTEX_LOCATION,
+            credentials=creds,
+        )
 
 # Pipeline
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -50,6 +80,7 @@ def _parse_language(language_str: str) -> Language:
 def create_stt_service(language: str = None):
     lang = _parse_language(language) if language else Language.EN_US
     return GoogleSTTService(
+        credentials_path=GOOGLE_CREDENTIALS_PATH,
         params=GoogleSTTService.InputParams(
             languages=[lang],
             model="latest_long",
@@ -61,6 +92,7 @@ def create_stt_service(language: str = None):
 
 def create_tts_service(voice_id: str = None):
     return GoogleTTSService(
+        credentials_path=GOOGLE_CREDENTIALS_PATH,
         voice_id=voice_id or "en-US-Chirp3-HD-Charon",
     )
 
@@ -74,13 +106,10 @@ def create_llm_service(llm_type: str, messages: list[dict]):
         raise ValueError(f"Wrong LLM format: {llm_type}. Expected: 'service.model'")
 
     if service_name.lower() == "google":
-        if HAS_GOOGLE_LLM:
-            llm = GoogleLLMService(model=model_name)
-        else:
-            llm = OpenAILLMService(
-                model=model_name,
-                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            )
+        llm = ServiceAccountGoogleLLMService(
+            credentials_path=GOOGLE_CREDENTIALS_PATH,
+            model=model_name,
+        )
         ctx = OpenAILLMContext(messages=valid_messages)
         aggregator = llm.create_context_aggregator(ctx)
         return llm, aggregator

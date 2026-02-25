@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -39,9 +40,10 @@ type ARICaller struct {
 }
 
 type ARIExternalMediaResponse struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	State string `json:"state"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	State       string            `json:"state"`
+	ChannelVars map[string]string `json:"channelvars,omitempty"`
 }
 
 type ARIBridgeResponse struct {
@@ -77,18 +79,43 @@ func (c *ARIClient) ConnectEvents(ctx context.Context) (*websocket.Conn, error) 
 	return conn, nil
 }
 
-func (c *ARIClient) CreateExternalMedia(ctx context.Context, externalHost string) (*ARIExternalMediaResponse, error) {
-	params := url.Values{}
-	params.Set("app", ariApp)
-	params.Set("external_host", externalHost)
-	params.Set("encapsulation", "none")
-	params.Set("transport", "websocket")
-	params.Set("connection_type", "client")
-	params.Set("format", "slin16")
-	params.Set("direction", "both")
+func (c *ARIClient) CreateExternalMedia(ctx context.Context) (*ARIExternalMediaResponse, error) {
+	body := map[string]string{
+		"app":             ariApp,
+		"external_host":   "INCOMING",
+		"encapsulation":   "none",
+		"transport":       "websocket",
+		"connection_type": "server",
+		"format":          "slin16",
+		"direction":       "both",
+	}
+	reqURL := fmt.Sprintf("%s/channels/externalMedia", c.baseURL)
+	return doARIPost[ARIExternalMediaResponse](ctx, c, reqURL, body)
+}
 
-	reqURL := fmt.Sprintf("%s/channels/externalMedia?%s", c.baseURL, params.Encode())
-	return doARIPost[ARIExternalMediaResponse](ctx, c, reqURL, nil)
+func (c *ARIClient) ConnectAsteriskWS(ctx context.Context, connectionID string) (*websocket.Conn, error) {
+	mediaURI := fmt.Sprintf("ws://localhost:8088/media/%s", connectionID)
+	dialer := websocket.Dialer{}
+	conn, _, err := dialer.DialContext(ctx, mediaURI, nil)
+	if err != nil {
+		return nil, fmt.Errorf("asterisk media ws dial %s: %w", mediaURI, err)
+	}
+
+	// Wait for MEDIA_START text message
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	msgType, _, err := conn.ReadMessage()
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("waiting for MEDIA_START: %w", err)
+	}
+	conn.SetReadDeadline(time.Time{})
+
+	if msgType != websocket.TextMessage {
+		conn.Close()
+		return nil, fmt.Errorf("expected text message for MEDIA_START, got type %d", msgType)
+	}
+
+	return conn, nil
 }
 
 func (c *ARIClient) CreateBridge(ctx context.Context) (*ARIBridgeResponse, error) {

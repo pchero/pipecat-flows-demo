@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,9 +18,8 @@ import (
 )
 
 const (
-	goWSListenAddr   = ":8080"
-	goWSExternalHost = "host.docker.internal:8080"
-	pythonRunnerURL  = "http://localhost:8000"
+	goWSListenAddr  = ":8080"
+	pythonRunnerURL = "http://localhost:8000"
 )
 
 func main() {
@@ -30,7 +30,6 @@ func main() {
 	ari := NewARIClient()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ws/asterisk/{id}", HandleAsteriskWS(sm))
 	mux.HandleFunc("GET /ws/pipecat/{id}", HandlePipecatWS(sm))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
@@ -54,6 +53,11 @@ func main() {
 	go ReadARIEvents(ctx, ariConn, func(event ARIEvent) {
 		switch event.Type {
 		case "StasisStart":
+			// Skip ExternalMedia channels to avoid infinite loop
+			if strings.HasPrefix(event.Channel.Name, "WebSocket/") {
+				log.Printf("Skipping StasisStart for ExternalMedia channel %s", event.Channel.ID)
+				return
+			}
 			go handleStasisStart(ctx, sm, ari, event)
 		case "StasisEnd":
 			go handleStasisEnd(sm, event)
@@ -83,6 +87,7 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 		cleanupSession(sm, ari, session)
 	}()
 
+	// Answer the inbound channel
 	if err := ari.AnswerChannel(sessionCtx, channelID); err != nil {
 		log.Printf("Failed to answer channel %s: %v", channelID, err)
 		sessionCancel()
@@ -90,16 +95,28 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	}
 	log.Printf("Answered channel %s for session %s", channelID, sessionID)
 
-	externalHost := fmt.Sprintf("%s/ws/asterisk/%s", goWSExternalHost, sessionID)
-	em, err := ari.CreateExternalMedia(sessionCtx, externalHost)
+	// Create ExternalMedia (Asterisk acts as WS server)
+	em, err := ari.CreateExternalMedia(sessionCtx)
 	if err != nil {
 		log.Printf("Failed to create ExternalMedia session %s: %v", sessionID, err)
 		sessionCancel()
 		return
 	}
 	session.EMChannelID = em.ID
-	log.Printf("Created ExternalMedia %s for session %s", em.ID, sessionID)
+	connectionID := em.ChannelVars["MEDIA_WEBSOCKET_CONNECTION_ID"]
+	log.Printf("Created ExternalMedia %s connID=%s session %s", em.ID, connectionID, sessionID)
 
+	// Connect to Asterisk's media WebSocket
+	astConn, err := ari.ConnectAsteriskWS(sessionCtx, connectionID)
+	if err != nil {
+		log.Printf("Failed to connect Asterisk WS session %s: %v", sessionID, err)
+		sessionCancel()
+		return
+	}
+	session.AstConn = astConn
+	log.Printf("Connected to Asterisk media WS session %s", sessionID)
+
+	// Create bridge and add both channels
 	bridge, err := ari.CreateBridge(sessionCtx)
 	if err != nil {
 		log.Printf("Failed to create bridge session %s: %v", sessionID, err)
@@ -120,6 +137,7 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	}
 	log.Printf("Bridge %s ready [%s, %s] session %s", bridge.ID, channelID, em.ID, sessionID)
 
+	// Start Python Pipecat pipeline
 	if err := startPythonRunner(sessionCtx, sessionID); err != nil {
 		log.Printf("Failed to start Python runner session %s: %v", sessionID, err)
 		sessionCancel()
@@ -127,19 +145,7 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	}
 	log.Printf("Python pipeline started session %s", sessionID)
 
-	// Wait for WebSocket connections
-	select {
-	case conn := <-session.AstConnCh:
-		session.AstConn = conn
-		log.Printf("Asterisk WS connected session %s", sessionID)
-	case <-time.After(15 * time.Second):
-		log.Printf("Timeout waiting for Asterisk WS session %s", sessionID)
-		sessionCancel()
-		return
-	case <-sessionCtx.Done():
-		return
-	}
-
+	// Wait for Pipecat WebSocket connections
 	select {
 	case conn := <-session.PipecatInputCh:
 		session.PipecatInputConn = conn
@@ -159,8 +165,6 @@ func handleStasisStart(ctx context.Context, sm *SessionManager, ari *ARIClient, 
 	case <-time.After(30 * time.Second):
 		log.Printf("Timeout waiting for Pipecat output WS session %s", sessionID)
 		sessionCancel()
-		return
-	case <-sessionCtx.Done():
 		return
 	}
 
@@ -216,7 +220,7 @@ func cleanupSession(sm *SessionManager, ari *ARIClient, session *Session) {
 func startPythonRunner(ctx context.Context, sessionID string) error {
 	reqBody := map[string]any{
 		"id":       sessionID,
-		"llm_type": "google.gemini-2.0-flash",
+		"llm_type": "google.gemini-2.5-flash",
 		"stt_type": "google",
 		"stt_language": "en-US",
 		"tts_type":     "google",

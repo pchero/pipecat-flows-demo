@@ -10,38 +10,7 @@ import (
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  65536,
 	WriteBufferSize: 65536,
-	Subprotocols:    []string{"media"},
 	CheckOrigin:     func(r *http.Request) bool { return true },
-}
-
-func HandleAsteriskWS(sm *SessionManager) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		sessionID := r.PathValue("id")
-		if sessionID == "" {
-			http.Error(w, "missing session ID", http.StatusBadRequest)
-			return
-		}
-
-		session := sm.Get(sessionID)
-		if session == nil {
-			http.Error(w, "session not found", http.StatusNotFound)
-			return
-		}
-
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			log.Printf("Asterisk WS upgrade error session %s: %v", sessionID, err)
-			return
-		}
-		log.Printf("Asterisk WebSocket connected for session %s", sessionID)
-
-		select {
-		case session.AstConnCh <- conn:
-		default:
-			log.Printf("Asterisk conn channel full for session %s", sessionID)
-			conn.Close()
-		}
-	}
 }
 
 func HandlePipecatWS(sm *SessionManager) http.HandlerFunc {
