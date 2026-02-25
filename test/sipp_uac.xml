@@ -35,18 +35,19 @@
   <!-- Expect 183 Session Progress -->
   <recv response="183" optional="true" timeout="5000" />
 
-  <!-- Expect 200 OK (mandatory) -->
-  <recv response="200" timeout="30000" />
+  <!-- Expect 200 OK (mandatory) - store record-route for in-dialog routing -->
+  <recv response="200" timeout="30000" rrs="true" rtd="true" />
 
   <!-- Send ACK -->
   <send>
     <![CDATA[
-      ACK sip:[next_url] SIP/2.0
+      ACK [next_url] SIP/2.0
       Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
       From: "Test" <sip:2000@[local_ip]:[local_port]>;tag=[call_number]
       To: <sip:1000@[remote_ip]:[remote_port]>[peer_tag_param]
       Call-ID: [call_id]
       CSeq: 1 ACK
+      [routes]
       Contact: <sip:2000@[local_ip]:[local_port]>
       Max-Forwards: 70
       Content-Length: 0
@@ -60,12 +61,13 @@
   <!-- Send BYE -->
   <send retrans="500">
     <![CDATA[
-      BYE sip:[next_url] SIP/2.0
+      BYE [next_url] SIP/2.0
       Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
       From: "Test" <sip:2000@[local_ip]:[local_port]>;tag=[call_number]
       To: <sip:1000@[remote_ip]:[remote_port]>[peer_tag_param]
       Call-ID: [call_id]
       CSeq: 2 BYE
+      [routes]
       Contact: <sip:2000@[local_ip]:[local_port]>
       Max-Forwards: 70
       Content-Length: 0
