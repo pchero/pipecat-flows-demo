@@ -1,0 +1,221 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	ariBaseURL  = "http://localhost:8088/ari"
+	ariWSURL    = "ws://localhost:8088/ari/events"
+	ariUser     = "hamsai"
+	ariPassword = "hamsai123"
+	ariApp      = "hamsai"
+)
+
+type ARIEvent struct {
+	Type    string     `json:"type"`
+	Channel ARIChannel `json:"channel,omitempty"`
+}
+
+type ARIChannel struct {
+	ID     string    `json:"id"`
+	Name   string    `json:"name"`
+	State  string    `json:"state"`
+	Caller ARICaller `json:"caller,omitempty"`
+}
+
+type ARICaller struct {
+	Name   string `json:"name"`
+	Number string `json:"number"`
+}
+
+type ARIExternalMediaResponse struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+type ARIBridgeResponse struct {
+	ID string `json:"id"`
+}
+
+type ARIClient struct {
+	baseURL  string
+	user     string
+	password string
+}
+
+func NewARIClient() *ARIClient {
+	return &ARIClient{
+		baseURL:  ariBaseURL,
+		user:     ariUser,
+		password: ariPassword,
+	}
+}
+
+func (c *ARIClient) ConnectEvents(ctx context.Context) (*websocket.Conn, error) {
+	u, _ := url.Parse(ariWSURL)
+	q := u.Query()
+	q.Set("app", ariApp)
+	q.Set("api_key", fmt.Sprintf("%s:%s", c.user, c.password))
+	u.RawQuery = q.Encode()
+
+	dialer := websocket.Dialer{}
+	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("ari websocket dial: %w", err)
+	}
+	return conn, nil
+}
+
+func (c *ARIClient) CreateExternalMedia(ctx context.Context, externalHost string) (*ARIExternalMediaResponse, error) {
+	params := url.Values{}
+	params.Set("app", ariApp)
+	params.Set("external_host", externalHost)
+	params.Set("encapsulation", "none")
+	params.Set("transport", "websocket")
+	params.Set("connection_type", "client")
+	params.Set("format", "slin16")
+	params.Set("direction", "both")
+
+	reqURL := fmt.Sprintf("%s/channels/externalMedia?%s", c.baseURL, params.Encode())
+	return doARIPost[ARIExternalMediaResponse](ctx, c, reqURL, nil)
+}
+
+func (c *ARIClient) CreateBridge(ctx context.Context) (*ARIBridgeResponse, error) {
+	params := url.Values{}
+	params.Set("type", "mixing")
+	reqURL := fmt.Sprintf("%s/bridges?%s", c.baseURL, params.Encode())
+	return doARIPost[ARIBridgeResponse](ctx, c, reqURL, nil)
+}
+
+func (c *ARIClient) AddChannelToBridge(ctx context.Context, bridgeID, channelID string) error {
+	params := url.Values{}
+	params.Set("channel", channelID)
+	reqURL := fmt.Sprintf("%s/bridges/%s/addChannel?%s", c.baseURL, bridgeID, params.Encode())
+	_, err := doARIPost[json.RawMessage](ctx, c, reqURL, nil)
+	return err
+}
+
+func (c *ARIClient) AnswerChannel(ctx context.Context, channelID string) error {
+	reqURL := fmt.Sprintf("%s/channels/%s/answer", c.baseURL, channelID)
+	_, err := doARIPost[json.RawMessage](ctx, c, reqURL, nil)
+	return err
+}
+
+func (c *ARIClient) HangupChannel(ctx context.Context, channelID string) error {
+	reqURL := fmt.Sprintf("%s/channels/%s", c.baseURL, channelID)
+	req, err := http.NewRequestWithContext(ctx, "DELETE", reqURL, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(c.user, c.password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("ari DELETE %s: %s %s", reqURL, resp.Status, string(body))
+	}
+	return nil
+}
+
+func (c *ARIClient) DeleteBridge(ctx context.Context, bridgeID string) error {
+	reqURL := fmt.Sprintf("%s/bridges/%s", c.baseURL, bridgeID)
+	req, err := http.NewRequestWithContext(ctx, "DELETE", reqURL, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(c.user, c.password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("ari DELETE bridge %s: %s %s", bridgeID, resp.Status, string(body))
+	}
+	return nil
+}
+
+func doARIPost[T any](ctx context.Context, c *ARIClient, reqURL string, body any) (*T, error) {
+	var reqBody io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reqBody = bytes.NewReader(data)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(c.user, c.password)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ari POST %s: %w", reqURL, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("ari POST %s: %s %s", reqURL, resp.Status, string(respBody))
+	}
+
+	if len(respBody) == 0 {
+		var zero T
+		return &zero, nil
+	}
+
+	var result T
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, fmt.Errorf("ari unmarshal: %w (body: %s)", err, string(respBody))
+	}
+	return &result, nil
+}
+
+func ReadARIEvents(ctx context.Context, conn *websocket.Conn, handler func(ARIEvent)) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				log.Println("ARI WebSocket closed normally")
+			} else {
+				log.Printf("ARI WebSocket read error: %v", err)
+			}
+			return
+		}
+
+		var event ARIEvent
+		if err := json.Unmarshal(data, &event); err != nil {
+			log.Printf("ARI event unmarshal error: %v", err)
+			continue
+		}
+		handler(event)
+	}
+}
