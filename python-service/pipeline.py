@@ -19,10 +19,7 @@ from pipecat.services.google.llm import GoogleLLMService
 
 from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
 
-GOOGLE_CREDENTIALS_PATH = os.environ.get(
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "/home/pchero/service_accounts/google_service_account.json",
-)
+GOOGLE_CREDENTIALS_PATH = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
 
 
 VERTEX_PROJECT = os.environ.get("VERTEX_PROJECT", "voipbin-production")
@@ -50,10 +47,14 @@ class ServiceAccountGoogleLLMService(GoogleLLMService):
             credentials=creds,
         )
 
+
+# pipecat-flows adapter uses type(llm).__name__ == "GoogleLLMService" for detection.
+# Rename our subclass so the adapter recognizes it as a Google LLM.
+ServiceAccountGoogleLLMService.__name__ = "GoogleLLMService"
+
 # Pipeline
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -63,6 +64,9 @@ from pipecat.transports.websocket.client import (
     WebsocketClientTransport,
 )
 
+from pipecat_flows import FlowManager
+
+from flows.restaurant import create_flow_config
 from task import task_manager
 
 PIPECATCALL_ADDRESS = os.environ.get("PIPECATCALL_ADDRESS", "localhost:8080")
@@ -164,7 +168,8 @@ async def run_pipeline(
         return {"tts_service": tts_service}
 
     async def init_llm():
-        llm_service, aggregator = create_llm_service(llm_type, llm_messages)
+        # Pass empty messages — FlowManager controls context via flow nodes
+        llm_service, aggregator = create_llm_service(llm_type, [])
         return {"llm_service": llm_service, "llm_context_aggregator": aggregator}
 
     async def init_output_ws():
@@ -219,8 +224,16 @@ async def run_pipeline(
 
     await task_manager.add(id, task)
 
-    # Warmup: trigger initial LLM greeting
-    await task.queue_frames([LLMRunFrame()])
+    # Set up Pipecat Flows for structured conversation
+    flow_config = create_flow_config()
+    flow_manager = FlowManager(
+        task=task,
+        llm=llm_service,
+        context_aggregator=llm_context_aggregator,
+        tts=tts_service,
+        flow_config=flow_config,
+    )
+    await flow_manager.initialize()
 
     runner = PipelineRunner()
     logger.info(f"Total init: {time.monotonic() - total_start:.3f}s. Running pipeline id={id}")

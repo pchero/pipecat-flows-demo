@@ -105,7 +105,7 @@ Greet the caller and ask how you can help.
 
 ## Credentials
 
-- GCP service account: `/home/pchero/service_accounts/google_service_account.json`
+- GCP service account: set via `GOOGLE_APPLICATION_CREDENTIALS` env var
 - Project: `voipbin-production`
 - Used for: Google STT, Google TTS, Gemini LLM
 

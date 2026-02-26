@@ -9,18 +9,25 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 const (
-	ariBaseURL  = "http://localhost:8088/ari"
-	ariWSURL    = "ws://localhost:8088/ari/events"
-	ariUser     = "hamsai"
-	ariPassword = "hamsai123"
-	ariApp      = "hamsai"
+	ariBaseURL = "http://localhost:8088/ari"
+	ariWSURL   = "ws://localhost:8088/ari/events"
+	ariUser    = "hamsai"
+	ariApp     = "hamsai"
 )
+
+func getARIPassword() string {
+	if v := os.Getenv("ARI_PASSWORD"); v != "" {
+		return v
+	}
+	return "hamsai123"
+}
 
 type ARIEvent struct {
 	Type    string     `json:"type"`
@@ -60,7 +67,7 @@ func NewARIClient() *ARIClient {
 	return &ARIClient{
 		baseURL:  ariBaseURL,
 		user:     ariUser,
-		password: ariPassword,
+		password: getARIPassword(),
 	}
 }
 

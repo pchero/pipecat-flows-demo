@@ -6,6 +6,10 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
+ARI_PASSWORD="${ARI_PASSWORD:-hamsai123}"
+: "${GOOGLE_APPLICATION_CREDENTIALS:?Set GOOGLE_APPLICATION_CREDENTIALS to your service account JSON path}"
+export GOOGLE_APPLICATION_CREDENTIALS ARI_PASSWORD
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -58,7 +62,7 @@ log_info "Step 1: Checking Docker services..."
 
 docker ps --format "{{.Names}}" | grep -q "docker-asterisk-1"; check "Asterisk container running" $?
 docker ps --format "{{.Names}}" | grep -q "docker-kamailio-1"; check "Kamailio container running" $?
-curl -sf -u hamsai:hamsai123 http://localhost:8088/ari/asterisk/info > /dev/null 2>&1; check "Asterisk ARI responding" $?
+curl -sf -u "hamsai:$ARI_PASSWORD" http://localhost:8088/ari/asterisk/info > /dev/null 2>&1; check "Asterisk ARI responding" $?
 
 # ─── Step 2: Start Go service ──────────────────────────────────
 log_info "Step 2: Building and starting Go service..."
@@ -93,7 +97,7 @@ curl -sf http://localhost:8000/openapi.json > /dev/null 2>&1; check "Python serv
 # ─── Step 4: Verify ARI stasis app ─────────────────────────────
 log_info "Step 4: Checking Stasis app registration..."
 
-curl -sf -u hamsai:hamsai123 http://localhost:8088/ari/applications/hamsai 2>/dev/null | grep -q '"name":"hamsai"'
+curl -sf -u "hamsai:$ARI_PASSWORD" http://localhost:8088/ari/applications/hamsai 2>/dev/null | grep -q '"name":"hamsai"'
 check "Stasis app 'hamsai' registered" $?
 
 # ─── Step 5: Send SIP call ─────────────────────────────────────
@@ -163,7 +167,7 @@ sleep 3
 try_grep "cleaned up" /tmp/hamsai_go_test.log; check "Session cleaned up" $?
 
 # Check no active channels remain
-ACTIVE_CHANNELS=$(curl -sf -u hamsai:hamsai123 http://localhost:8088/ari/channels 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null || echo "-1")
+ACTIVE_CHANNELS=$(curl -sf -u "hamsai:$ARI_PASSWORD" http://localhost:8088/ari/channels 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null || echo "-1")
 [ "$ACTIVE_CHANNELS" = "0" ]; check "No orphaned channels (count=$ACTIVE_CHANNELS)" $?
 
 # ─── Summary ──────────────────────────────────────────────────
