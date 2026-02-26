@@ -1339,7 +1339,7 @@ protobuf>=5.29.0
 
 ```bash
 # python-service/.env
-GOOGLE_APPLICATION_CREDENTIALS=/home/pchero/service_accounts/google_service_account.json
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/google_service_account.json
 
 # Go service address for Pipecat WebSocket transport
 PIPECATCALL_ADDRESS=localhost:8080
@@ -1730,7 +1730,7 @@ Verify ARI: `curl -s -u hamsai:hamsai123 http://localhost:8088/ari/asterisk/info
 
 ```bash
 cd /home/pchero/tmp/hamsai_simple/python-service
-GOOGLE_APPLICATION_CREDENTIALS=/home/pchero/service_accounts/google_service_account.json python main.py
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/google_service_account.json python main.py
 ```
 
 Verify: `curl -s http://localhost:8000/docs` — FastAPI docs page loads.

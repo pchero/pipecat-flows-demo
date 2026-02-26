@@ -1,0 +1,25 @@
+services:
+  kamailio:
+    build:
+      context: ./kamailio
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+    depends_on:
+      - asterisk
+    networks:
+      - hamsai
+
+  asterisk:
+    build:
+      context: ./asterisk
+    ports:
+      - "8088:8088"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - hamsai
+
+networks:
+  hamsai:
+    driver: bridge

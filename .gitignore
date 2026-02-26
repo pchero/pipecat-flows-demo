@@ -1,0 +1,12 @@
+# Go binary
+go-service/go-service
+
+# Python venv
+python-service/venv/
+
+# SIPp logs
+*.log
+sipp_uac_*_errors.log
+
+# Environment files
+python-service/.env
